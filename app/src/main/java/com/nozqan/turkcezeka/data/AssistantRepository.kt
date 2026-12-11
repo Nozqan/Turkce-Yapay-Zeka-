@@ -12,13 +12,13 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.encodeToString
-import kotlinx.serialization.encodeToJsonElement
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.encodeToJsonElement
 import kotlinx.serialization.json.put
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
@@ -181,6 +181,32 @@ class AssistantRepository(
     suspend fun deleteMemory(id: String) = memories.delete(id)
     suspend fun clearMemories() = memories.deleteAll()
 
+    suspend fun addTextDocument(
+        title: String,
+        text: String,
+        category: String,
+        tags: String,
+        sourceUrl: String
+    ): KnowledgeDocument {
+        val clean = text.trim()
+        require(title.isNotBlank()) { "Belge adı boş olamaz." }
+        require(clean.isNotBlank()) { "Belge metni boş olamaz." }
+        if (clean.length > MAX_DOCUMENT_CHARS) throw AssistantException("Belge metni 500.000 karakteri aşamaz.")
+        val hash = sha256(clean)
+        if (knowledge.findByHash(hash) != null) throw AssistantException("Bu belge bilgi tabanında zaten var.")
+        val id = UUID.randomUUID().toString()
+        val now = System.currentTimeMillis()
+        val document = KnowledgeDocument(
+            id, title.trim().take(200), category.take(80), tags.take(500), sourceUrl.take(1000),
+            hash, "Hazır", now, now
+        )
+        knowledge.putDocument(document)
+        knowledge.putChunks(chunkText(clean).mapIndexed { index, chunk ->
+            KnowledgeChunk(UUID.randomUUID().toString(), id, index, chunk)
+        })
+        return document
+    }
+
     suspend fun importDocument(
         uri: Uri,
         displayName: String,
@@ -202,32 +228,6 @@ class AssistantRepository(
                         total += read
                         if (total > MAX_DOCUMENT_BYTES) throw AssistantException("Dosya çok büyük. En fazla 10 MB içe aktarılabilir.")
                         output.write(buffer, 0, read)
-                    }
-
-                    suspend fun addTextDocument(
-                        title: String,
-                        text: String,
-                        category: String,
-                        tags: String,
-                        sourceUrl: String
-                    ): KnowledgeDocument {
-                        val clean = text.trim()
-                        require(title.isNotBlank()) { "Belge adı boş olamaz." }
-                        require(clean.isNotBlank()) { "Belge metni boş olamaz." }
-                        if (clean.length > MAX_DOCUMENT_CHARS) throw AssistantException("Belge metni 500.000 karakteri aşamaz.")
-                        val hash = sha256(clean)
-                        if (knowledge.findByHash(hash) != null) throw AssistantException("Bu belge bilgi tabanında zaten var.")
-                        val id = UUID.randomUUID().toString()
-                        val now = System.currentTimeMillis()
-                        val doc = KnowledgeDocument(
-                            id, title.trim().take(200), category.take(80), tags.take(500), sourceUrl.take(1000),
-                            hash, "Hazır", now, now
-                        )
-                        knowledge.putDocument(doc)
-                        knowledge.putChunks(chunkText(clean).mapIndexed { index, chunk ->
-                            KnowledgeChunk(UUID.randomUUID().toString(), id, index, chunk)
-                        })
-                        return doc
                     }
                 }
             }
@@ -360,7 +360,7 @@ class AssistantRepository(
         if (!key.isNullOrBlank()) builder.header("Authorization", "Bearer $key")
         val request = builder.build()
         val response = withContext(Dispatchers.IO) { client.newCall(request).execute() }
-        response.use {
+        return response.use {
             when (it.code) {
                 in 200..299 -> if (config.provider == "backend") "Backend bağlantısı başarılı." else "Sağlayıcı bağlantısı başarılı."
                 401, 403 -> throw AssistantException("API anahtarı geçersiz veya yetkisiz.")
@@ -368,42 +368,42 @@ class AssistantRepository(
                 429 -> throw AssistantException("Sağlayıcı istek kotası dolu. Daha sonra yeniden deneyin.")
                 else -> throw mapHttpError(it.code)
             }
+        }
+    }
 
-            suspend fun authenticateBackend(email: String, password: String, register: Boolean) = withContext(Dispatchers.IO) {
-                val config = settings.settings.first()
-                if (config.provider != "backend") throw AssistantException("Önce Backend proxy sağlayıcısını seçin.")
-                validateEndpoint(config.baseUrl)
-                if (password.length !in 12..128) throw AssistantException("Parola 12-128 karakter olmalıdır.")
-                if (!email.contains('@') || email.length > 254) throw AssistantException("E-posta adresini kontrol edin.")
-                val endpoint = config.baseUrl.trimEnd('/') + if (register) "/v1/auth/register" else "/v1/auth/login"
-                val payload = json.encodeToString(
-                    buildJsonObject {
-                        put("email", email.trim().lowercase())
-                        put("password", password)
-                    }
-                )
-                val request = Request.Builder().url(endpoint)
-                    .post(payload.toRequestBody("application/json".toMediaType()))
-                    .build()
-                val response = client.newCall(request).execute()
-                response.use {
-                    if (!it.isSuccessful) {
-                        val message = when (it.code) {
-                            409 -> "Bu e-posta için hesap zaten var. Giriş yapmayı deneyin."
-                            422 -> "E-posta veya parola biçimi geçersiz. Parola en az 12 karakter olmalıdır."
-                            429 -> "Çok fazla deneme yapıldı. Biraz sonra yeniden deneyin."
-                            in 500..599 -> "Backend geçici olarak kullanılamıyor."
-                            else -> "Backend kimlik doğrulamayı reddetti (HTTP ${it.code})."
-                        }
-                        throw AssistantException(message)
-                    }
-                    val body = it.body?.string() ?: throw AssistantException("Backend boş kimlik doğrulama yanıtı verdi.")
-                    val token = try { json.decodeFromString<BackendTokenResponse>(body) }
-                    catch (e: Exception) { throw AssistantException("Backend kimlik doğrulama yanıtı geçersiz.", cause = e) }
-                    if (token.accessToken.isBlank() || token.expiresIn <= 0) throw AssistantException("Backend geçersiz erişim belirteci verdi.")
-                    secretStore.saveApiKey(token.accessToken)
-                }
+    suspend fun authenticateBackend(email: String, password: String, register: Boolean) = withContext(Dispatchers.IO) {
+        val config = settings.settings.first()
+        if (config.provider != "backend") throw AssistantException("Önce Backend proxy sağlayıcısını seçin.")
+        validateEndpoint(config.baseUrl)
+        if (password.length !in 12..128) throw AssistantException("Parola 12-128 karakter olmalıdır.")
+        if (!email.contains('@') || email.length > 254) throw AssistantException("E-posta adresini kontrol edin.")
+        val endpoint = config.baseUrl.trimEnd('/') + if (register) "/v1/auth/register" else "/v1/auth/login"
+        val payload = json.encodeToString(
+            buildJsonObject {
+                put("email", email.trim().lowercase())
+                put("password", password)
             }
+        )
+        val request = Request.Builder().url(endpoint)
+            .post(payload.toRequestBody("application/json".toMediaType()))
+            .build()
+        val response = client.newCall(request).execute()
+        response.use {
+            if (!it.isSuccessful) {
+                val message = when (it.code) {
+                    409 -> "Bu e-posta için hesap zaten var. Giriş yapmayı deneyin."
+                    422 -> "E-posta veya parola biçimi geçersiz. Parola en az 12 karakter olmalıdır."
+                    429 -> "Çok fazla deneme yapıldı. Biraz sonra yeniden deneyin."
+                    in 500..599 -> "Backend geçici olarak kullanılamıyor."
+                    else -> "Backend kimlik doğrulamayı reddetti (HTTP ${it.code})."
+                }
+                throw AssistantException(message)
+            }
+            val body = it.body?.string() ?: throw AssistantException("Backend boş kimlik doğrulama yanıtı verdi.")
+            val token = try { json.decodeFromString<BackendTokenResponse>(body) }
+            catch (e: Exception) { throw AssistantException("Backend kimlik doğrulama yanıtı geçersiz.", cause = e) }
+            if (token.accessToken.isBlank() || token.expiresIn <= 0) throw AssistantException("Backend geçersiz erişim belirteci verdi.")
+            secretStore.saveApiKey(token.accessToken)
         }
     }
 

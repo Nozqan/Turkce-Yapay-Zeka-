@@ -42,6 +42,8 @@ Android SDK 35 ve JDK 17 yüklü bir ortamda:
 ./gradlew assembleDebug
 ```
 
+Debug APK'sı `app/build/outputs/apk/debug/` dizininde oluşturulur. GitHub Actions'taki başarılı CI çalıştırmasının **Artifacts** bölümünden `turkce-zeka-debug-apk` olarak indirilebilir.
+
 Backend testleri (Python 3.12):
 
 ```sh
